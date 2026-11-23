@@ -48,6 +48,15 @@ fn forwarded_message() -> u32 {
     *ID.get_or_init(|| crate::message::register("civ3-renderer/ordered-forwarded-key/v1"))
 }
 
+/// The message a forwarded key or character is posted as (0 if it could
+/// not be registered). A pump that takes only keyboard messages
+/// (`WM_KEYDOWN..=WM_SYSDEADCHAR`, as a game's modal loop may) must take
+/// these too: a forwarded key is never posted as `WM_KEYDOWN`, and left in
+/// the queue it would reach whatever loop takes everything next.
+pub fn forwarded_key_message() -> u32 {
+    forwarded_message()
+}
+
 fn post(window: Window, wparam: usize, lparam: isize) -> bool {
     let id = forwarded_message();
     if id == 0 || !crate::message::is_intercepted(window) {
