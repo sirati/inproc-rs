@@ -51,7 +51,7 @@ pub mod hidden;
 pub mod loader;
 #[cfg(windows)]
 pub mod paint;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod pe;
 #[cfg(windows)]
 pub mod pointer;

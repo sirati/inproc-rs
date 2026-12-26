@@ -42,16 +42,60 @@ struct Hidden {
     rects: handoff::Mailbox<[i32; 4]>,
 }
 
+/// Transitional marker while a slot is being claimed or retired.
+const BUSY: u32 = u32::MAX;
+
+/// Serializes rare first-claim table scans so two threads never allocate two
+/// slots for the same hidden window. Hot-path invalidations and `BeginPaint`
+/// never touch this flag.
+static CLAIMING: AtomicBool = AtomicBool::new(false);
+
+struct ClaimGuard;
+
+impl ClaimGuard {
+    fn lock() -> Self {
+        while CLAIMING.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        ClaimGuard
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        CLAIMING.store(false, Ordering::Release);
+    }
+}
+
 /// More hidden windows than a program paints.
 static HIDDEN: LazyLock<[Hidden; 8]> = LazyLock::new(|| {
     std::array::from_fn(|_| Hidden { window: AtomicU32::new(0), waiting: AtomicBool::new(false), rects: handoff::Mailbox::new() })
 });
 
 fn hidden(window: u32, claim: bool) -> Option<&'static Hidden> {
+    if window == 0 || window == BUSY {
+        return None;
+    }
     let table = &*HIDDEN;
-    table.iter().find(|h| h.window.load(Ordering::Acquire) == window).or_else(|| {
-        claim.then(|| table.iter().find(|h| h.window.compare_exchange(0, window, Ordering::AcqRel, Ordering::Acquire).is_ok() || h.window.load(Ordering::Acquire) == window)).flatten()
-    })
+    if let Some(entry) = table.iter().find(|h| h.window.load(Ordering::Acquire) == window) {
+        return Some(entry);
+    }
+    if !claim {
+        return None;
+    }
+    let _guard = ClaimGuard::lock();
+    if let Some(entry) = table.iter().find(|h| h.window.load(Ordering::Acquire) == window) {
+        return Some(entry);
+    }
+    let entry = table
+        .iter()
+        .find(|h| h.window.compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok())?;
+    // Discard any stale state from a previous window whose invalidation raced
+    // its destruction before publishing this slot to callers.
+    entry.waiting.store(false, Ordering::Release);
+    for _ in entry.rects.drain() {}
+    entry.window.store(window, Ordering::Release);
+    Some(entry)
 }
 
 /// Adds `rect` to what `window` has to paint; posts a paint message unless
@@ -60,11 +104,17 @@ fn invalidate(window: Window, rect: [i32; 4]) {
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return;
     }
-    let Some(entry) = hidden(window.handle(), true) else {
+    let handle = window.handle();
+    let Some(entry) = hidden(handle, true) else {
         window.post_paint();
         return;
     };
     entry.rects.send(rect);
+    // Re-check ownership after queuing: if `destroyed` retired this slot while
+    // we ran, do not leave `waiting` stuck true for the next window to reuse it.
+    if entry.window.load(Ordering::Acquire) != handle {
+        return;
+    }
     // Sent before the flag: a paint that cleared it drains this rect or a
     // new message is posted for it.
     if !entry.waiting.swap(true, Ordering::AcqRel) {
@@ -123,8 +173,14 @@ pub fn begun(hwnd: u32, paint: u32) {
 /// window must not inherit its pending area or consume another table entry.
 /// Called from WM_NCDESTROY and after a successful hooked DestroyWindow.
 pub fn destroyed(hwnd: u32) {
-    if hwnd == 0 { return; }
-    let Some(entry) = hidden(hwnd, false) else { return; };
+    if hwnd == 0 || hwnd == BUSY { return; }
+    let table = &*HIDDEN;
+    let Some(entry) = table
+        .iter()
+        .find(|h| h.window.compare_exchange(hwnd, BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok())
+    else {
+        return;
+    };
     entry.waiting.store(false, Ordering::Release);
     for _ in entry.rects.drain() {}
     entry.window.store(0, Ordering::Release);

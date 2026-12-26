@@ -1,31 +1,20 @@
 #!/usr/bin/env bash
 # Cargo runner for the *-pc-windows-gnu targets: runs the binary under Wine.
 #
-#   WINE_TEST_RUNTIME        Wine build (default: the one built for ~/wine-env, else `wine`)
-#   WINE_TEST_PREFIX  prefix (default $HOME/.cache/inproc-rs/wine-tests, created on demand)
+#   WINE_TEST_RUNTIME  Wine build directory (with bin/wine) (default: `wine` on PATH)
+#   WINE_TEST_PREFIX   prefix (default ${XDG_CACHE_HOME:-$HOME/.cache}/inproc-rs/wine-tests, created on demand)
 #
-# Wayland only, like the game: DISPLAY is dropped, the prefix uses
-# winewayland.drv, and WAYLAND_DISPLAY is passed through (a headless one from
-# tools/../~/wine-env/bin/wlh works). Vulkan goes to the host's drivers through
-# winevulkan, so TILE_RENDER_ADAPTER=radv still selects the AMD iGPU.
+# Wayland only: DISPLAY is dropped, the prefix uses winewayland.drv, and
+# WAYLAND_DISPLAY is passed through.
 set -euo pipefail
-wine_dir=${WINE_TEST_RUNTIME:-$(readlink -f "$HOME/.cache/civ3r-wine/wine" 2>/dev/null || true)}
+wine_dir=${WINE_TEST_RUNTIME:-}
 if [ -n "$wine_dir" ] && [ -x "$wine_dir/bin/wine" ]; then
   PATH=$wine_dir/bin:$PATH
 fi
-export WINEPREFIX=${WINE_TEST_PREFIX:-$HOME/.cache/inproc-rs/wine-tests}
+export WINEPREFIX=${WINE_TEST_PREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/inproc-rs/wine-tests}
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEDLLOVERRIDES="mscoree,mshtml=;${WINEDLLOVERRIDES:-}"
 unset DISPLAY
-# AMD iGPU only (see flake.nix).
-# 32-bit processes (the game) need an i686 RADV: the host has none, so use
-# Nix's, kept alive by a GC root.
-MESA32=$HOME/.cache/civ3r-wine/mesa-i686
-[ -e "$MESA32" ] || nix build --out-link "$MESA32" nixpkgs#pkgsi686Linux.mesa >/dev/null
-export VK_DRIVER_FILES=${VK_DRIVER_FILES:-/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json:$MESA32/share/vulkan/icd.d/radeon_icd.i686.json}
-export TILE_RENDER_ADAPTER=${TILE_RENDER_ADAPTER:-radv}
-export __EGL_VENDOR_LIBRARY_FILENAMES=/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json
-export DRI_PRIME=1
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
   mkdir -p "$WINEPREFIX"
   wineboot -i >/dev/null 2>&1

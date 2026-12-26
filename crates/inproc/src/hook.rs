@@ -20,7 +20,182 @@
 //! generates a trampoline with the hooked function's signature.
 //! [`thiscall_fn!`](crate::thiscall_fn) declares a foreign function to call.
 
+use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::mem::{MemError, Ptr32};
+
+/// One live code or slot patch recorded by [`SlotPatch`], [`InlinePatch`], or
+/// [`CallSitePatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchSpan {
+    pub addr: u32,
+    pub bytes: Vec<u8>,
+}
+
+static NEXT_PATCH_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_PATCHES: LazyLock<Mutex<Vec<(u64, PatchSpan)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn register_patch(addr: u32, bytes: Vec<u8>) -> u64 {
+    let id = NEXT_PATCH_ID.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_PATCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, PatchSpan { addr, bytes }));
+    id
+}
+
+fn unregister_patch(id: u64) {
+    ACTIVE_PATCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(entry_id, _)| *entry_id != id);
+}
+
+/// Returns every currently active [`SlotPatch`], [`InlinePatch`], and
+/// [`CallSitePatch`] in installation order (including hooks kept alive for the
+/// process with `std::mem::forget`).
+pub fn active_patches() -> Vec<PatchSpan> {
+    ACTIVE_PATCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, span)| span.clone())
+        .collect()
+}
+
+/// Re-applies every active patch overlapping `[start, start + len)`, in
+/// installation order. Returns how many patches were written.
+pub fn reapply_patches_in_range(start: u32, len: u32) -> Result<usize, HookError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let region_start = u64::from(start);
+    let region_end = region_start + u64::from(len);
+    let mut applied = 0usize;
+    for patch in active_patches() {
+        if patch.bytes.is_empty() {
+            continue;
+        }
+        let patch_start = u64::from(patch.addr);
+        let patch_end = patch_start + patch.bytes.len() as u64;
+        if patch_start < region_end && patch_end > region_start {
+            imp::write(patch.addr, &patch.bytes)?;
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// Mirrors a single patch `[addr, addr + bytes.len())` into a snapshot buffer
+/// covering `[region_base, region_base + region_size)` if the patch lies
+/// completely inside the region.
+pub fn sync_patch_to_snapshot(
+    addr: u32,
+    bytes: &[u8],
+    region_base: u32,
+    region_size: u32,
+    snapshot_buf: u32,
+) -> Result<bool, MemError> {
+    if snapshot_buf == 0 {
+        return Err(MemError::Null);
+    }
+    if bytes.is_empty() || region_size == 0 {
+        return Ok(false);
+    }
+    let region_start = u64::from(region_base);
+    let region_end = region_start + u64::from(region_size);
+    let patch_start = u64::from(addr);
+    let patch_end = patch_start + bytes.len() as u64;
+    if patch_start < region_start || patch_end > region_end {
+        return Ok(false);
+    }
+    let offset = patch_start - region_start;
+    let dst = u64::from(snapshot_buf).checked_add(offset).ok_or(MemError::Overflow)?;
+    crate::mem::write_bytes(dst, bytes)?;
+    Ok(true)
+}
+
+/// Mirrors every active patch that lies completely inside
+/// `[region_base, region_base + region_size)` into the snapshot buffer at
+/// `snapshot_buf` (e.g. C3X's `.text`, `.rdata`, or `.c3xtxt` baseline
+/// snapshots). Returns how many patches were written.
+pub fn sync_patches_to_snapshot(
+    region_base: u32,
+    region_size: u32,
+    snapshot_buf: u32,
+) -> Result<usize, MemError> {
+    if snapshot_buf == 0 {
+        return Err(MemError::Null);
+    }
+    if region_size == 0 {
+        return Ok(0);
+    }
+    let mut synced = 0usize;
+    for patch in active_patches() {
+        if sync_patch_to_snapshot(patch.addr, &patch.bytes, region_base, region_size, snapshot_buf)? {
+            synced += 1;
+        }
+    }
+    Ok(synced)
+}
+
+/// Pure slice variant of [`sync_patches_to_snapshot`]: copies every patch from
+/// `patches` lying completely inside `[region_base, region_base + snapshot.len())`
+/// into `snapshot` in order, returning how many patches were applied.
+pub fn sync_patches_to_slice(patches: &[PatchSpan], region_base: u32, snapshot: &mut [u8]) -> usize {
+    let region_start = u64::from(region_base);
+    let Some(region_end) = region_start.checked_add(snapshot.len() as u64) else {
+        return 0;
+    };
+    let mut synced = 0usize;
+    for patch in patches {
+        if patch.bytes.is_empty() {
+            continue;
+        }
+        let patch_start = u64::from(patch.addr);
+        let Some(patch_end) = patch_start.checked_add(patch.bytes.len() as u64) else {
+            continue;
+        };
+        if patch_start >= region_start && patch_end <= region_end {
+            let off = (patch_start - region_start) as usize;
+            snapshot[off..off + patch.bytes.len()].copy_from_slice(&patch.bytes);
+            synced += 1;
+        }
+    }
+    synced
+}
+
+/// Runs a hook handler inside `catch_unwind` so a panic never unwinds across
+/// FFI into the host program. If the handler panicked after already invoking
+/// the original function (`already()` returns `Some`), returns that saved
+/// result without re-executing the original function; otherwise falls back to
+/// `fallback()`.
+#[doc(hidden)]
+pub fn run_hook<R: Copy>(
+    name: &'static str,
+    body: impl FnOnce() -> R,
+    already: impl FnOnce() -> Option<R>,
+    fallback: impl FnOnce() -> R,
+) -> R {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(body)) {
+        Ok(r) => r,
+        Err(_) => {
+            let saved = already();
+            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                if saved.is_some() {
+                    ::log::error!("hook {name} panicked after calling original; returning its result");
+                } else {
+                    ::log::error!("hook {name} panicked; calling original");
+                }
+            }));
+            match saved {
+                Some(r) => r,
+                None => fallback(),
+            }
+        }
+    }
+}
 
 /// A hook's handler, read by every call of the hooked function on the
 /// game's thread without waiting for anyone. Installation and removal swap
@@ -77,6 +252,8 @@ pub enum HookError {
 pub struct SlotPatch {
     slot: Ptr32<u32>,
     original: u32,
+    patched: [u8; 4],
+    id: u64,
 }
 
 impl SlotPatch {
@@ -85,11 +262,34 @@ impl SlotPatch {
         self.original
     }
 
+    /// Address of the patched slot.
+    pub fn address(&self) -> u32 {
+        self.slot.raw()
+    }
+
+    /// The replacement value written into the slot.
+    pub fn patched_value(&self) -> u32 {
+        u32::from_le_bytes(self.patched)
+    }
+
+    /// The replacement bytes written into the slot.
+    pub fn patched_bytes(&self) -> &[u8; 4] {
+        &self.patched
+    }
+
+    /// Re-writes the replacement value into the slot (for recovering after an
+    /// external snapshot restore overwrites the table).
+    pub fn reapply(&self) -> Result<(), HookError> {
+        imp::write(self.slot.raw(), &self.patched)
+    }
+
     #[doc(hidden)]
     pub fn replace(slot: Ptr32<u32>, value: u32) -> Result<SlotPatch, HookError> {
         let original = slot.read()?;
-        imp::write(slot.raw(), &value.to_le_bytes())?;
-        Ok(SlotPatch { slot, original })
+        let bytes = value.to_le_bytes();
+        imp::write(slot.raw(), &bytes)?;
+        let id = register_patch(slot.raw(), bytes.to_vec());
+        Ok(SlotPatch { slot, original, patched: bytes, id })
     }
 }
 
@@ -108,6 +308,7 @@ pub fn write_code(addr: u32, bytes: &[u8]) -> Result<(), HookError> {
 
 impl Drop for SlotPatch {
     fn drop(&mut self) {
+        unregister_patch(self.id);
         if let Err(e) = imp::write(self.slot.raw(), &self.original.to_le_bytes()) {
             log::error!("restoring hooked slot {:?}: {e}", self.slot);
         }
@@ -119,13 +320,36 @@ impl Drop for SlotPatch {
 pub struct InlinePatch {
     target: u32,
     original: Vec<u8>,
+    patched: Vec<u8>,
     trampoline: u32,
+    id: u64,
 }
 
 impl InlinePatch {
     /// Address that behaves like the original, unpatched function.
     pub fn trampoline(&self) -> u32 {
         self.trampoline
+    }
+
+    /// Start address of the patched function.
+    pub fn address(&self) -> u32 {
+        self.target
+    }
+
+    /// The replacement jump (and any NOP padding) written at `address()`.
+    pub fn patched_bytes(&self) -> &[u8] {
+        &self.patched
+    }
+
+    /// The original prologue bytes saved before patching.
+    pub fn original_bytes(&self) -> &[u8] {
+        &self.original
+    }
+
+    /// Re-writes the jump patch at `address()` (for recovering after an
+    /// external snapshot restore overwrites the code section).
+    pub fn reapply(&self) -> Result<(), HookError> {
+        imp::write(self.target, &self.patched)
     }
 
     /// Verifies that `target` starts with exactly `expected`.
@@ -161,7 +385,8 @@ impl InlinePatch {
         let mut patch = jmp(target, detour).to_vec();
         patch.resize(expected.len(), 0x90);
         imp::write(target, &patch)?;
-        Ok(InlinePatch { target, original: expected.to_vec(), trampoline })
+        let id = register_patch(target, patch.clone());
+        Ok(InlinePatch { target, original: expected.to_vec(), patched: patch, trampoline, id })
     }
 }
 
@@ -180,13 +405,16 @@ impl InlinePatch {
         let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let destination = target.wrapping_add(5).wrapping_add(rel as u32);
         on_original(destination);
-        imp::write(target, &jmp(target, detour))?;
-        Ok(InlinePatch { target, original: bytes, trampoline: destination })
+        let patch = jmp(target, detour).to_vec();
+        imp::write(target, &patch)?;
+        let id = register_patch(target, patch.clone());
+        Ok(InlinePatch { target, original: bytes, patched: patch, trampoline: destination, id })
     }
 }
 
 impl Drop for InlinePatch {
     fn drop(&mut self) {
+        unregister_patch(self.id);
         // The trampoline is leaked on purpose: a thread may still be in it.
         if let Err(e) = imp::write(self.target, &self.original) {
             log::error!("restoring inline-hooked function {:#x}: {e}", self.target);
@@ -233,9 +461,31 @@ pub fn check_function_start(address: u32, prologue: &[u8]) -> Result<(), HookErr
 pub struct CallSitePatch {
     site: u32,
     original: [u8; 5],
+    patched: [u8; 5],
+    id: u64,
 }
 
 impl CallSitePatch {
+    /// Address of the patched `call rel32` instruction.
+    pub fn address(&self) -> u32 {
+        self.site
+    }
+
+    /// The replacement `call rel32` bytes written at `address()`.
+    pub fn patched_bytes(&self) -> &[u8; 5] {
+        &self.patched
+    }
+
+    /// The original `call rel32` bytes saved before patching.
+    pub fn original_bytes(&self) -> &[u8; 5] {
+        &self.original
+    }
+
+    /// Re-writes the replacement call instruction at `address()`.
+    pub fn reapply(&self) -> Result<(), HookError> {
+        imp::write(self.site, &self.patched)
+    }
+
     /// The function the `call rel32` at `site` calls, if its five bytes
     /// are exactly `expected` (which must be such a call).
     pub fn check(site: u32, expected: &[u8; 5]) -> Result<u32, HookError> {
@@ -253,13 +503,16 @@ impl CallSitePatch {
     pub fn install(site: u32, expected: &[u8; 5], detour: u32, on_original: impl FnOnce(u32)) -> Result<CallSitePatch, HookError> {
         let callee = Self::check(site, expected)?;
         on_original(callee);
-        imp::write(site, &call_rel(site, detour))?;
-        Ok(CallSitePatch { site, original: *expected })
+        let patched = call_rel(site, detour);
+        imp::write(site, &patched)?;
+        let id = register_patch(site, patched.to_vec());
+        Ok(CallSitePatch { site, original: *expected, patched, id })
     }
 }
 
 impl Drop for CallSitePatch {
     fn drop(&mut self) {
+        unregister_patch(self.id);
         if let Err(e) = imp::write(self.site, &self.original) {
             log::error!("restoring patched call at {:#x}: {e}", self.site);
         }
@@ -268,29 +521,72 @@ impl Drop for CallSitePatch {
 
 #[cfg(all(windows, target_arch = "x86"))]
 mod imp {
+    use std::sync::Mutex;
+
     use super::HookError;
     use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    /// Writes `bytes` at `addr`, making the pages writable meanwhile.
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Writes `bytes` at `addr`, serializing page protection changes and
+    /// preserving each page's individual original protection across page
+    /// boundaries.
     pub fn write(addr: u32, bytes: &[u8]) -> Result<(), HookError> {
-        let ptr = addr as usize as *mut core::ffi::c_void;
-        let mut old = 0u32;
-        // SAFETY: VirtualProtect/WriteProcessMemory validate the address and
-        // fail on unmapped memory; we never dereference it ourselves. Writes
-        // of up to 8 aligned bytes are observed atomically by other threads;
-        // longer patches are only applied to code the caller has vetted.
-        unsafe {
-            if VirtualProtect(ptr, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                return Err(HookError::Protect(addr));
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let start = addr as usize;
+        let end = start.checked_add(bytes.len()).ok_or(HookError::Mem(crate::MemError::Overflow))?;
+        let _lock = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut regions: Vec<(usize, usize, u32)> = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            // SAFETY: plain struct filled by VirtualQuery.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+            let queried = unsafe {
+                VirtualQuery(cursor as *const _, &mut info, core::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            if queried == 0 {
+                return Err(HookError::Protect(cursor as u32));
             }
+            let next = (info.BaseAddress as usize)
+                .checked_add(info.RegionSize)
+                .ok_or(HookError::Protect(cursor as u32))?;
+            if next <= cursor {
+                return Err(HookError::Protect(cursor as u32));
+            }
+            let chunk_end = next.min(end);
+            regions.push((cursor, chunk_end - cursor, 0));
+            cursor = chunk_end;
+        }
+        // SAFETY: VirtualProtect/WriteProcessMemory validate the address and
+        // fail on unmapped memory; we never dereference it ourselves. Each
+        // distinct protection region keeps its own saved protection.
+        unsafe {
+            for i in 0..regions.len() {
+                let (r_addr, r_len, _) = regions[i];
+                let mut old = 0u32;
+                if VirtualProtect(r_addr as *mut _, r_len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                    for &(prev_addr, prev_len, prev_old) in regions[..i].iter().rev() {
+                        let mut ignored = 0u32;
+                        VirtualProtect(prev_addr as *mut _, prev_len, prev_old, &mut ignored);
+                    }
+                    return Err(HookError::Protect(r_addr as u32));
+                }
+                regions[i].2 = old;
+            }
+            let ptr = start as *mut core::ffi::c_void;
             let mut done = 0usize;
             let ok = WriteProcessMemory(GetCurrentProcess(), ptr, bytes.as_ptr().cast(), bytes.len(), &mut done);
-            let mut ignored = 0u32;
-            VirtualProtect(ptr, bytes.len(), old, &mut ignored);
+            for &(r_addr, r_len, old) in regions.iter().rev() {
+                let mut ignored = 0u32;
+                VirtualProtect(r_addr as *mut _, r_len, old, &mut ignored);
+            }
             FlushInstructionCache(GetCurrentProcess(), ptr, bytes.len());
             if ok == 0 || done != bytes.len() {
                 return Err(HookError::Mem(crate::MemError::Unreadable { addr: addr as u64, len: bytes.len() }));
@@ -356,9 +652,20 @@ macro_rules! fastcall_hook {
                 pub $edx: u32,
                 $(pub $arg: u32,)*
                 original: u32,
+                original_result: ::core::cell::Cell<::core::option::Option<$ret>>,
             }
 
             impl Call {
+                #[cfg(target_arch = "x86")]
+                fn original_raw(&self, $this: u32, $($arg: u32),*) -> $ret {
+                    type Raw = extern "fastcall" fn(u32, u32 $(, $crate::__ident_u32!($arg))*) -> $ret;
+                    // SAFETY: `original` is the hooked function (or its
+                    // trampoline), whose signature is this macro
+                    // invocation's documented contract.
+                    let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
+                    f($this, self.$edx $(, $arg)*)
+                }
+
                 /// Runs the game's original function with the same arguments.
                 pub fn original(&self) -> $ret {
                     self.original_with(self.$this, $(self.$arg),*)
@@ -368,13 +675,10 @@ macro_rules! fastcall_hook {
                 pub fn original_with(&self, $this: u32, $($arg: u32),*) -> $ret {
                     #[cfg(target_arch = "x86")]
                     {
-                        type Raw = extern "fastcall" fn(u32, u32 $(, $crate::__ident_u32!($arg))*) -> $ret;
-                        // SAFETY: `original` is the hooked function (or its
-                        // trampoline), whose signature is this macro
-                        // invocation's documented contract.
-                        let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
                         let _original = $crate::hook_time::Original::enter();
-                        f($this, self.$edx $(, $arg)*)
+                        let result = self.original_raw($this, $($arg),*);
+                        self.original_result.set(::core::option::Option::Some(result));
+                        result
                     }
                     #[cfg(not(target_arch = "x86"))]
                     { let _ = ($this, $($arg),*); unreachable!("hooks only run in 32-bit x86 processes") }
@@ -383,18 +687,25 @@ macro_rules! fastcall_hook {
 
             #[cfg(target_arch = "x86")]
             extern "fastcall" fn trampoline($this: u32, $edx: u32 $(, $arg: u32)*) -> $ret {
-                let call = Call { $this, $edx, $($arg,)* original: ORIGINAL.load(SeqCst) };
-                let _timed = $crate::hook_time::Hook::enter(&STAT);
-                let Some(handler) = HANDLER.get() else { return call.original() };
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| handler(&call))) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        // Never unwind into the foreign program; fall back
-                        // to the game's own behaviour.
-                        ::log::error!(concat!("hook ", stringify!($name), " panicked; calling original"));
-                        call.original()
-                    }
-                }
+                let call = Call {
+                    $this,
+                    $edx,
+                    $($arg,)*
+                    original: ORIGINAL.load(SeqCst),
+                    original_result: ::core::cell::Cell::new(::core::option::Option::None),
+                };
+                let Some(handler) = HANDLER.get() else {
+                    return call.original_raw(call.$this, $(call.$arg),*);
+                };
+                $crate::hook::run_hook(
+                    stringify!($name),
+                    || {
+                        let _timed = $crate::hook_time::Hook::enter(&STAT);
+                        handler(&call)
+                    },
+                    || call.original_result.take(),
+                    || call.original_raw(call.$this, $(call.$arg),*),
+                )
             }
 
             $crate::__hook_common!($name, $ret);
@@ -412,6 +723,8 @@ macro_rules! __ident_u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     #[test]
     fn jmp_encodes_relative_targets() {
         assert_eq!(super::jmp(0x1000, 0x1005), [0xE9, 0, 0, 0, 0]);
@@ -428,6 +741,80 @@ mod tests {
         assert_eq!(super::call_target(0x1000, &[0xE8, 0, 0]), None);
         let to = 0x1000_2000;
         assert_eq!(super::call_target(0x60_53B4, &super::call_rel(0x60_53B4, to)), Some(to));
+    }
+
+    #[test]
+    fn run_hook_catches_panic_before_original_and_falls_back_once() {
+        let original_calls = Cell::new(0u32);
+        let saved = Cell::new(None);
+        let out = super::run_hook(
+            "before_original",
+            || -> u32 { panic!("boom before original") },
+            || saved.take(),
+            || {
+                original_calls.set(original_calls.get() + 1);
+                42
+            },
+        );
+        assert_eq!(out, 42);
+        assert_eq!(original_calls.get(), 1);
+    }
+
+    #[test]
+    fn run_hook_does_not_reexecute_original_when_handler_panics_after_calling_it() {
+        let original_calls = Cell::new(0u32);
+        let saved = Cell::new(None);
+        let out = super::run_hook(
+            "after_original",
+            || -> u32 {
+                original_calls.set(original_calls.get() + 1);
+                saved.set(Some(99));
+                panic!("boom after original");
+            },
+            || saved.take(),
+            || {
+                original_calls.set(original_calls.get() + 1);
+                123
+            },
+        );
+        assert_eq!(out, 99);
+        assert_eq!(original_calls.get(), 1);
+    }
+
+    #[test]
+    fn sync_patches_to_slice_mirrors_in_range_patches_and_skips_out_of_range() {
+        let mut rdata = vec![0xAAu8; 0x100];
+        let patches = [
+            // Inside .rdata: simulated GetAsyncKeyState IAT slot at 0x6650_0020.
+            super::PatchSpan { addr: 0x6650_0020, bytes: 0x1234_5678u32.to_le_bytes().to_vec() },
+            // Later patch overwriting part of the same region wins in order.
+            super::PatchSpan { addr: 0x6650_0020, bytes: 0xDEAD_BEEFu32.to_le_bytes().to_vec() },
+            // Inside .text (outside .rdata): must be skipped.
+            super::PatchSpan { addr: 0x0040_1000, bytes: vec![0xE9, 1, 2, 3, 4] },
+            // Partially straddling end of .rdata: must be skipped safely.
+            super::PatchSpan { addr: 0x6650_00FE, bytes: vec![1, 2, 3, 4] },
+            // Overflowing u32::MAX: must be skipped safely.
+            super::PatchSpan { addr: u32::MAX - 1, bytes: vec![1, 2, 3, 4] },
+        ];
+        let synced = super::sync_patches_to_slice(&patches, 0x6650_0000, &mut rdata);
+        assert_eq!(synced, 2);
+        assert_eq!(&rdata[0x20..0x24], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(rdata[0x1F], 0xAA);
+        assert_eq!(rdata[0x24], 0xAA);
+        assert_eq!(rdata[0xFE], 0xAA);
+        assert_eq!(rdata[0xFF], 0xAA);
+    }
+
+    #[test]
+    fn sync_patch_to_snapshot_rejects_null_buffer() {
+        assert_eq!(
+            super::sync_patch_to_snapshot(0x6650_0020, &[1, 2, 3, 4], 0x6650_0000, 0x100, 0),
+            Err(crate::MemError::Null)
+        );
+        assert_eq!(
+            super::sync_patches_to_snapshot(0x6650_0000, 0x100, 0),
+            Err(crate::MemError::Null)
+        );
     }
 }
 
@@ -460,20 +847,28 @@ macro_rules! call_site_hook {
             /// One pass through the call site.
             pub struct Call {
                 original: u32,
+                original_result: ::core::cell::Cell<::core::option::Option<$ret>>,
             }
 
             impl Call {
+                #[cfg(target_arch = "x86")]
+                fn original_raw(&self) -> $ret {
+                    type Raw = extern "C" fn() -> $ret;
+                    // SAFETY: `original` is the target of the checked
+                    // `call rel32`, whose signature this macro
+                    // invocation declares.
+                    let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
+                    f()
+                }
+
                 /// Calls the function the site called before.
                 pub fn original(&self) -> $ret {
                     #[cfg(target_arch = "x86")]
                     {
-                        type Raw = extern "C" fn() -> $ret;
-                        // SAFETY: `original` is the target of the checked
-                        // `call rel32`, whose signature this macro
-                        // invocation declares.
-                        let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
                         let _original = $crate::hook_time::Original::enter();
-                        f()
+                        let result = self.original_raw();
+                        self.original_result.set(::core::option::Option::Some(result));
+                        result
                     }
                     #[cfg(not(target_arch = "x86"))]
                     { unreachable!("call site hooks only run in 32-bit x86 processes") }
@@ -488,27 +883,50 @@ macro_rules! call_site_hook {
 
             #[cfg(target_arch = "x86")]
             extern "C" fn detour() -> $ret {
-                let call = Call { original: ORIGINAL.load(SeqCst) };
-                let _timed = $crate::hook_time::Hook::enter(&STAT);
+                let call = Call {
+                    original: ORIGINAL.load(SeqCst),
+                    original_result: ::core::cell::Cell::new(::core::option::Option::None),
+                };
                 let handler = HANDLER.load(SeqCst);
                 if handler == 0 {
-                    return call.original();
+                    return call.original_raw();
                 }
                 // SAFETY: only `install` stores here, and only a
                 // `fn(&Call) -> $ret`.
                 let handler = unsafe { ::core::mem::transmute::<usize, fn(&Call) -> $ret>(handler) };
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| handler(&call))) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        // Never unwind into the foreign program.
-                        ::log::error!(concat!("call site hook ", stringify!($name), " panicked; calling original"));
-                        call.original()
-                    }
-                }
+                $crate::hook::run_hook(
+                    stringify!($name),
+                    || {
+                        let _timed = $crate::hook_time::Hook::enter(&STAT);
+                        handler(&call)
+                    },
+                    || call.original_result.take(),
+                    || call.original_raw(),
+                )
             }
 
             /// An active patch; the call site is restored when dropped.
             pub struct Installed(Option<$crate::hook::CallSitePatch>);
+
+            impl Installed {
+                /// Address of the patched call site.
+                pub fn patch_address(&self) -> Option<u32> {
+                    self.0.as_ref().map($crate::hook::CallSitePatch::address)
+                }
+
+                /// Replacement bytes written at `patch_address()`.
+                pub fn patched_bytes(&self) -> Option<&[u8]> {
+                    self.0.as_ref().map(|p| p.patched_bytes().as_slice())
+                }
+
+                /// Re-writes the call site patch after an external restore.
+                pub fn reapply(&self) -> Result<(), $crate::hook::HookError> {
+                    match &self.0 {
+                        Some(p) => p.reapply(),
+                        None => Ok(()),
+                    }
+                }
+            }
 
             impl Drop for Installed {
                 fn drop(&mut self) {
@@ -684,6 +1102,36 @@ macro_rules! __hook_common {
         /// An active hook; uninstalls when dropped.
         pub struct Installed(Option<Patch>);
 
+        impl Installed {
+            /// Start address of the patched slot, prologue, or call site.
+            pub fn patch_address(&self) -> Option<u32> {
+                match self.0.as_ref()? {
+                    Patch::Slot(p) => Some(p.address()),
+                    Patch::Inline(p) => Some(p.address()),
+                    Patch::CallSite(p) => Some(p.address()),
+                }
+            }
+
+            /// Replacement bytes written at `patch_address()`.
+            pub fn patched_bytes(&self) -> Option<&[u8]> {
+                match self.0.as_ref()? {
+                    Patch::Slot(p) => Some(p.patched_bytes().as_slice()),
+                    Patch::Inline(p) => Some(p.patched_bytes()),
+                    Patch::CallSite(p) => Some(p.patched_bytes().as_slice()),
+                }
+            }
+
+            /// Re-writes this hook's patch after an external restore.
+            pub fn reapply(&self) -> Result<(), $crate::hook::HookError> {
+                match &self.0 {
+                    Some(Patch::Slot(p)) => p.reapply(),
+                    Some(Patch::Inline(p)) => p.reapply(),
+                    Some(Patch::CallSite(p)) => p.reapply(),
+                    None => Ok(()),
+                }
+            }
+        }
+
         impl Drop for Installed {
             fn drop(&mut self) {
                 // Restore the code first, then retire the handler (a call
@@ -711,7 +1159,10 @@ macro_rules! __hook_common {
                     HANDLER.set(Some(Box::new(handler)));
                     $crate::hook::SlotPatch::replace(slot, trampoline as *const () as usize as u32)
                 })();
-                result.map(|p| Installed(Some(Patch::Slot(p)))).inspect_err(|_| ACTIVE.store(false, SeqCst))
+                result.map(|p| Installed(Some(Patch::Slot(p)))).inspect_err(|_| {
+                    HANDLER.set(None);
+                    ACTIVE.store(false, SeqCst);
+                })
             }
             #[cfg(not(target_arch = "x86"))]
             { let _ = (slot, handler); Err($crate::hook::HookError::Unsupported) }
@@ -832,9 +1283,19 @@ macro_rules! stdcall_hook {
             pub struct Call {
                 $(pub $arg: u32,)*
                 original: u32,
+                original_result: ::core::cell::Cell<::core::option::Option<$ret>>,
             }
 
             impl Call {
+                #[cfg(target_arch = "x86")]
+                fn original_raw(&self, $($arg: u32),*) -> $ret {
+                    type Raw = extern "stdcall" fn($($crate::__ident_u32!($arg)),*) -> $ret;
+                    // SAFETY: `original` is the hooked function, whose
+                    // signature is this macro invocation's contract.
+                    let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
+                    f($($arg),*)
+                }
+
                 /// Runs the original function with the same arguments.
                 pub fn original(&self) -> $ret {
                     self.original_with($(self.$arg),*)
@@ -844,12 +1305,10 @@ macro_rules! stdcall_hook {
                 pub fn original_with(&self, $($arg: u32),*) -> $ret {
                     #[cfg(target_arch = "x86")]
                     {
-                        type Raw = extern "stdcall" fn($($crate::__ident_u32!($arg)),*) -> $ret;
-                        // SAFETY: `original` is the hooked function, whose
-                        // signature is this macro invocation's contract.
-                        let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
                         let _original = $crate::hook_time::Original::enter();
-                        f($($arg),*)
+                        let result = self.original_raw($($arg),*);
+                        self.original_result.set(::core::option::Option::Some(result));
+                        result
                     }
                     #[cfg(not(target_arch = "x86"))]
                     { let _ = ($($arg),*); unreachable!("hooks only run in 32-bit x86 processes") }
@@ -858,16 +1317,23 @@ macro_rules! stdcall_hook {
 
             #[cfg(target_arch = "x86")]
             extern "stdcall" fn trampoline($($arg: u32),*) -> $ret {
-                let call = Call { $($arg,)* original: ORIGINAL.load(SeqCst) };
-                let _timed = $crate::hook_time::Hook::enter(&STAT);
-                let Some(handler) = HANDLER.get() else { return call.original() };
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| handler(&call))) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        ::log::error!(concat!("hook ", stringify!($name), " panicked; calling original"));
-                        call.original()
-                    }
-                }
+                let call = Call {
+                    $($arg,)*
+                    original: ORIGINAL.load(SeqCst),
+                    original_result: ::core::cell::Cell::new(::core::option::Option::None),
+                };
+                let Some(handler) = HANDLER.get() else {
+                    return call.original_raw($(call.$arg),*);
+                };
+                $crate::hook::run_hook(
+                    stringify!($name),
+                    || {
+                        let _timed = $crate::hook_time::Hook::enter(&STAT);
+                        handler(&call)
+                    },
+                    || call.original_result.take(),
+                    || call.original_raw($(call.$arg),*),
+                )
             }
 
             $crate::__hook_common!($name, $ret);
@@ -895,9 +1361,19 @@ macro_rules! cdecl_hook {
             pub struct Call {
                 $(pub $arg: u32,)*
                 original: u32,
+                original_result: ::core::cell::Cell<::core::option::Option<$ret>>,
             }
 
             impl Call {
+                #[cfg(target_arch = "x86")]
+                fn original_raw(&self, $($arg: u32),*) -> $ret {
+                    type Raw = extern "C" fn($($crate::__ident_u32!($arg)),*) -> $ret;
+                    // SAFETY: `original` is the hooked function, whose
+                    // signature is this macro invocation's contract.
+                    let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
+                    f($($arg),*)
+                }
+
                 /// Runs the original function with the same arguments.
                 pub fn original(&self) -> $ret {
                     self.original_with($(self.$arg),*)
@@ -907,12 +1383,10 @@ macro_rules! cdecl_hook {
                 pub fn original_with(&self, $($arg: u32),*) -> $ret {
                     #[cfg(target_arch = "x86")]
                     {
-                        type Raw = extern "C" fn($($crate::__ident_u32!($arg)),*) -> $ret;
-                        // SAFETY: `original` is the hooked function, whose
-                        // signature is this macro invocation's contract.
-                        let f: Raw = unsafe { ::core::mem::transmute::<usize, Raw>(self.original as usize) };
                         let _original = $crate::hook_time::Original::enter();
-                        f($($arg),*)
+                        let result = self.original_raw($($arg),*);
+                        self.original_result.set(::core::option::Option::Some(result));
+                        result
                     }
                     #[cfg(not(target_arch = "x86"))]
                     { let _ = ($($arg),*); unreachable!("hooks only run in 32-bit x86 processes") }
@@ -921,16 +1395,23 @@ macro_rules! cdecl_hook {
 
             #[cfg(target_arch = "x86")]
             extern "C" fn trampoline($($arg: u32),*) -> $ret {
-                let call = Call { $($arg,)* original: ORIGINAL.load(SeqCst) };
-                let _timed = $crate::hook_time::Hook::enter(&STAT);
-                let Some(handler) = HANDLER.get() else { return call.original() };
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| handler(&call))) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        ::log::error!(concat!("hook ", stringify!($name), " panicked; calling original"));
-                        call.original()
-                    }
-                }
+                let call = Call {
+                    $($arg,)*
+                    original: ORIGINAL.load(SeqCst),
+                    original_result: ::core::cell::Cell::new(::core::option::Option::None),
+                };
+                let Some(handler) = HANDLER.get() else {
+                    return call.original_raw($(call.$arg),*);
+                };
+                $crate::hook::run_hook(
+                    stringify!($name),
+                    || {
+                        let _timed = $crate::hook_time::Hook::enter(&STAT);
+                        handler(&call)
+                    },
+                    || call.original_result.take(),
+                    || call.original_raw($(call.$arg),*),
+                )
             }
 
             $crate::__hook_common!($name, $ret);

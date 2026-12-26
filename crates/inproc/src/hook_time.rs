@@ -63,7 +63,7 @@ thread_local! {
 }
 
 fn thread_key() -> u32 {
-    KEY.with(|k| *k)
+    KEY.try_with(|k| *k).unwrap_or(0)
 }
 
 fn enabled() -> bool {
@@ -74,7 +74,10 @@ fn enabled() -> bool {
 /// calls from any thread change nothing). Off with `CIV3R_HOOK_TIMING=0`.
 pub fn watch_current_thread() {
     if WATCHED.load(Relaxed) == 0 && enabled() {
-        let _ = WATCHED.compare_exchange(0, thread_key(), Relaxed, Relaxed);
+        let key = thread_key();
+        if key != 0 {
+            let _ = WATCHED.compare_exchange(0, key, Relaxed, Relaxed);
+        }
     }
 }
 
@@ -152,12 +155,16 @@ impl Hook {
             return Hook(None);
         }
         stat.register();
-        Hook(Some(STATE.with(|s| {
-            let mut state = s.get();
-            let before = enter_hook(&mut state, stat, now_ns());
-            s.set(state);
-            before
-        })))
+        Hook(
+            STATE
+                .try_with(|s| {
+                    let mut state = s.get();
+                    let before = enter_hook(&mut state, stat, now_ns());
+                    s.set(state);
+                    before
+                })
+                .ok(),
+        )
     }
 }
 
@@ -165,7 +172,7 @@ impl Drop for Hook {
     #[inline]
     fn drop(&mut self) {
         if let Some(before) = self.0.take() {
-            STATE.with(|s| {
+            let _ = STATE.try_with(|s| {
                 let mut state = s.get();
                 leave_hook(&mut state, before, now_ns());
                 s.set(state);
@@ -184,12 +191,16 @@ impl Original {
         if !watched() {
             return Original(None);
         }
-        Original(Some(STATE.with(|s| {
-            let mut state = s.get();
-            let before = enter_original(&mut state, now_ns());
-            s.set(state);
-            before
-        })))
+        Original(
+            STATE
+                .try_with(|s| {
+                    let mut state = s.get();
+                    let before = enter_original(&mut state, now_ns());
+                    s.set(state);
+                    before
+                })
+                .ok(),
+        )
     }
 }
 
@@ -197,7 +208,7 @@ impl Drop for Original {
     #[inline]
     fn drop(&mut self) {
         if let Some(before) = self.0.take() {
-            STATE.with(|s| {
+            let _ = STATE.try_with(|s| {
                 let mut state = s.get();
                 leave_original(&mut state, before, now_ns());
                 s.set(state);

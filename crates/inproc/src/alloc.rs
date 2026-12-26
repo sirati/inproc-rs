@@ -37,11 +37,27 @@ const HEAP_ALIGN: usize = 8;
 #[cfg(target_pointer_width = "64")]
 const HEAP_ALIGN: usize = 16;
 
+/// Set when the process is terminating (`DllMain(DLL_PROCESS_DETACH)` with
+/// `reserved != NULL`). Once set, other threads have already been terminated
+/// by the OS without running `Drop`, so spinning on `busy` would deadlock.
+static PROCESS_DETACHING: AtomicBool = AtomicBool::new(false);
+
+/// Marks the process as detaching during `ExitProcess` so [`PrivateHeap`]
+/// never spins on a guard abandoned by a terminated thread.
+pub fn mark_process_detaching() {
+    PROCESS_DETACHING.store(true, Ordering::Release);
+}
+
 /// A heap of our own for `#[global_allocator]`; see the module docs.
 pub struct PrivateHeap {
     heap: AtomicPtr<c_void>,
+    /// Serialized fallback heap used only if `busy` is abandoned during
+    /// process detach.
+    detach_heap: AtomicPtr<c_void>,
     /// Set by the allocation, reallocation or free that uses the heap now.
     busy: AtomicBool,
+    /// Per-instance detach flag (mirrors [`PROCESS_DETACHING`] for tests).
+    detaching: AtomicBool,
 }
 
 impl Default for PrivateHeap {
@@ -52,7 +68,59 @@ impl Default for PrivateHeap {
 
 impl PrivateHeap {
     pub const fn new() -> Self {
-        PrivateHeap { heap: AtomicPtr::new(std::ptr::null_mut()), busy: AtomicBool::new(false) }
+        PrivateHeap {
+            heap: AtomicPtr::new(std::ptr::null_mut()),
+            detach_heap: AtomicPtr::new(std::ptr::null_mut()),
+            busy: AtomicBool::new(false),
+            detaching: AtomicBool::new(false),
+        }
+    }
+
+    fn is_detaching(&self) -> bool {
+        PROCESS_DETACHING.load(Ordering::Acquire) || self.detaching.load(Ordering::Acquire)
+    }
+
+    /// The fallback heap used only if `busy` was abandoned during process
+    /// detach. Created serialized (`flags = 0`) so it needs no spin guard and
+    /// never touches the potentially torn primary heap.
+    fn detach_heap(&self) -> *mut c_void {
+        let existing = self.detach_heap.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return existing;
+        }
+        // SAFETY: a fresh serialized private heap for process teardown.
+        let created = unsafe { HeapCreate(0, 0, 0) };
+        if created.is_null() {
+            return self.detach_heap.load(Ordering::Acquire);
+        }
+        match self.detach_heap.compare_exchange(
+            std::ptr::null_mut(),
+            created,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => created,
+            Err(winner) => {
+                // SAFETY: `created` is ours and nothing has allocated from it.
+                unsafe { HeapDestroy(created) };
+                winner
+            }
+        }
+    }
+
+    /// Tries once to acquire `busy` without spinning. Used during process
+    /// detach, where any thread still holding `busy` has already been killed.
+    fn try_lock_once(&self) -> Option<Guard<'_>> {
+        if !self.busy.swap(true, Ordering::Acquire) {
+            // SAFETY: plain reads of this thread's id and the tick count.
+            unsafe {
+                HELD_SINCE.store(GetTickCount64(), Ordering::Relaxed);
+                HOLDER.store(GetCurrentThreadId(), Ordering::Relaxed);
+            }
+            Some(Guard(&self.busy))
+        } else {
+            None
+        }
     }
 
     /// The heap, created on first use. If another thread creates one at the
@@ -144,14 +212,15 @@ pub fn watchdog(path: &std::path::Path, watched: Watched) -> std::io::Result<()>
         let mut seen = [(0u64, 0u64, false); 16];
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            // SAFETY: a plain read of the tick count.
-            let now = unsafe { GetTickCount64() };
             let mut line = Line::default();
             let holder = HOLDER.load(Ordering::Relaxed);
             let since = HELD_SINCE.load(Ordering::Relaxed);
-            if holder != 0 && now.saturating_sub(since) >= STUCK_MS && reported_hold != (holder, since) {
+            // SAFETY: a plain read of the tick count.
+            let now = unsafe { GetTickCount64() };
+            let held_ms = now.saturating_sub(since);
+            if holder != 0 && held_ms >= STUCK_MS && reported_hold != (holder, since) {
                 reported_hold = (holder, since);
-                let _ = write!(line, "tick {now}: the allocator's guard held by thread {holder:#x} for {} ms\n", now - since);
+                let _ = write!(line, "tick {now}: the allocator's guard held by thread {holder:#x} for {held_ms} ms\n");
             } else if holder == 0 && reported_hold.0 != 0 {
                 let _ = write!(line, "tick {now}: the allocator's guard free again (was thread {:#x})\n", reported_hold.0);
                 reported_hold = (0, 0);
@@ -163,14 +232,15 @@ pub fn watchdog(path: &std::path::Path, watched: Watched) -> std::io::Result<()>
                     continue;
                 }
                 let (last, at, stuck) = &mut seen[i];
+                let stalled_ms = now.saturating_sub(*at);
                 if value != *last || *at == 0 {
                     if *stuck {
-                        let _ = write!(line, "tick {now}: {name} moves again after {} ms\n", now - *at);
+                        let _ = write!(line, "tick {now}: {name} moves again after {stalled_ms} ms\n");
                     }
                     (*last, *at, *stuck) = (value, now, false);
-                } else if !*stuck && now - *at >= STUCK_MS {
+                } else if !*stuck && stalled_ms >= STUCK_MS {
                     *stuck = true;
-                    let _ = write!(line, "tick {now}: {name} has not moved for {} ms\n", now - *at);
+                    let _ = write!(line, "tick {now}: {name} has not moved for {stalled_ms} ms\n");
                 }
             }
             if line.len > 0 {
@@ -217,19 +287,42 @@ impl PrivateHeap {
     }
 
     fn raw_alloc_with(&self, layout: Layout, flags: u32, create: impl FnOnce() -> *mut c_void) -> *mut u8 {
-        let heap = self.heap_or_create(create);
-        if heap.is_null() { return std::ptr::null_mut(); }
+        let (heap, heap_flags, _guard) = if self.is_detaching() {
+            match self.try_lock_once() {
+                Some(guard) => {
+                    let heap = self.heap_or_create(create);
+                    if heap.is_null() {
+                        return std::ptr::null_mut();
+                    }
+                    (heap, HEAP_NO_SERIALIZE | flags, Some(guard))
+                }
+                None => {
+                    // A terminated thread abandoned `busy`; allocate from a
+                    // fresh serialized heap instead of spinning or touching the
+                    // potentially torn primary heap.
+                    let heap = self.detach_heap();
+                    if heap.is_null() {
+                        return std::ptr::null_mut();
+                    }
+                    (heap, flags, None)
+                }
+            }
+        } else {
+            let heap = self.heap_or_create(create);
+            if heap.is_null() {
+                return std::ptr::null_mut();
+            }
+            (heap, HEAP_NO_SERIALIZE | flags, Some(self.lock()))
+        };
         if layout.align() <= HEAP_ALIGN {
-            let _guard = self.lock();
-            // SAFETY: a valid heap handle, serialized by the guard.
-            return unsafe { HeapAlloc(heap, HEAP_NO_SERIALIZE | flags, layout.size()) as *mut u8 };
+            // SAFETY: a valid heap handle, serialized by `_guard` when
+            // `HEAP_NO_SERIALIZE` is set or by the OS for `detach_heap`.
+            return unsafe { HeapAlloc(heap, heap_flags, layout.size()) as *mut u8 };
         }
         let Some(size) = layout.size().checked_add(layout.align()) else { return std::ptr::null_mut() };
-        let block = {
-            let _guard = self.lock();
-            // SAFETY: as above.
-            unsafe { HeapAlloc(heap, HEAP_NO_SERIALIZE | flags, size) as *mut u8 }
-        };
+        // SAFETY: as above.
+        let block = unsafe { HeapAlloc(heap, heap_flags, size) as *mut u8 };
+        drop(_guard);
         if block.is_null() {
             return block;
         }
@@ -245,6 +338,12 @@ impl PrivateHeap {
     }
 
     fn raw_free(&self, ptr: *mut u8, layout: Layout) {
+        if self.is_detaching() {
+            // During `ExitProcess` (`DLL_PROCESS_DETACH`), other threads may
+            // have died mid-allocation and the OS reclaims the entire address
+            // space immediately after `DllMain` returns.
+            return;
+        }
         let block = if layout.align() <= HEAP_ALIGN {
             ptr
         } else {
@@ -277,7 +376,7 @@ unsafe impl GlobalAlloc for PrivateHeap {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.align() <= HEAP_ALIGN {
+        if layout.align() <= HEAP_ALIGN && !self.is_detaching() {
             let heap = self.heap();
             if heap.is_null() { return std::ptr::null_mut(); }
             let _guard = self.lock();
@@ -484,5 +583,47 @@ mod creation_failure_tests {
         // SAFETY: this isolated test owns the empty heap; no later call uses
         // either PrivateHeap instance, so it can release that handle now.
         unsafe { assert_ne!(HeapDestroy(winner_handle), 0); }
+    }
+
+    #[test]
+    fn detaching_with_an_abandoned_guard_allocates_reallocates_and_frees_without_deadlocking() {
+        let heap = PrivateHeap::new();
+        let small = Layout::from_size_align(32, 8).unwrap();
+        let aligned = Layout::from_size_align(64, 64).unwrap();
+        // SAFETY: isolated heap test; simulating a thread terminated while
+        // holding `busy` during ExitProcess -> DLL_PROCESS_DETACH.
+        unsafe {
+            let before = heap.alloc(small);
+            assert!(!before.is_null());
+            before.write_bytes(0x5A, 32);
+
+            // Simulate a killed thread abandoning `busy`.
+            heap.busy.store(true, Ordering::SeqCst);
+            heap.detaching.store(true, Ordering::Release);
+
+            let p = heap.alloc_zeroed(small);
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p, 32).iter().all(|&b| b == 0));
+
+            let q = heap.alloc(aligned);
+            assert!(!q.is_null());
+            assert_eq!(q as usize % 64, 0);
+
+            let grown = heap.realloc(before, small, 128);
+            assert!(!grown.is_null());
+            assert!(std::slice::from_raw_parts(grown, 32).iter().all(|&b| b == 0x5A));
+
+            // Must not deadlock or corrupt the abandoned heap.
+            heap.dealloc(p, small);
+            heap.dealloc(q, aligned);
+            heap.dealloc(grown, Layout::from_size_align(128, 8).unwrap());
+
+            let primary = heap.heap.load(Ordering::Acquire);
+            let detach = heap.detach_heap.load(Ordering::Acquire);
+            assert!(!detach.is_null());
+            assert_ne!(primary, detach);
+            assert_ne!(HeapDestroy(detach), 0);
+            assert_ne!(HeapDestroy(primary), 0);
+        }
     }
 }

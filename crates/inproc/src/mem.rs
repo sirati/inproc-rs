@@ -120,7 +120,7 @@ impl<T: Pod> Ptr32<T> {
 /// `NtReadVirtualMemory`): cheap natively, costly where the program runs
 /// emulated (FEX on Apple silicon). For per-frame accounting.
 pub fn thread_accesses() -> (u64, u64) {
-    ACCESSES.with(|a| (a[0].get(), a[1].get()))
+    ACCESSES.try_with(|a| (a[0].get(), a[1].get())).unwrap_or((0, 0))
 }
 
 thread_local! {
@@ -132,7 +132,7 @@ pub fn read_bytes(addr: u64, out: &mut [u8]) -> Result<(), MemError> {
     if out.is_empty() {
         return Ok(());
     }
-    ACCESSES.with(|a| a[0].set(a[0].get() + 1));
+    let _ = ACCESSES.try_with(|a| a[0].set(a[0].get() + 1));
     if addr == 0 {
         return Err(MemError::Null);
     }
@@ -146,7 +146,7 @@ pub fn write_bytes(addr: u64, bytes: &[u8]) -> Result<(), MemError> {
     if bytes.is_empty() {
         return Ok(());
     }
-    ACCESSES.with(|a| a[1].set(a[1].get() + 1));
+    let _ = ACCESSES.try_with(|a| a[1].set(a[1].get() + 1));
     if addr == 0 {
         return Err(MemError::Null);
     }

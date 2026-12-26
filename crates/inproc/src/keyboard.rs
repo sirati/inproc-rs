@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
@@ -178,8 +179,10 @@ pub(crate) fn observe(message: Message) -> bool {
     if unsafe { GetKeyboardState(state.as_mut_ptr()) } == 0 {
         return explicit_release;
     }
-    HELD.with(|held| {
-        let mut held = held.borrow_mut();
+    let _ = HELD.try_with(|held| {
+        let Ok(mut held) = held.try_borrow_mut() else {
+            return;
+        };
         let window = message.window.handle();
         let mut changed = if releasing {
             held.remove(&window).unwrap_or(0)
@@ -223,7 +226,11 @@ pub(crate) fn observe(message: Message) -> bool {
 /// The modifier sides ([`SIDES`] bits) forwarded keys hold now on the
 /// calling UI thread, as it dispatched them.
 fn forwarded() -> u32 {
-    HELD.with(|held| held.try_borrow().map_or(0, |held| held.values().fold(0, |all, &mask| all | u32::from(mask))))
+    HELD.try_with(|held| {
+        held.try_borrow()
+            .map_or(0, |held| held.values().fold(0, |all, &mask| all | u32::from(mask)))
+    })
+    .unwrap_or(0)
 }
 
 /// Whether forwarded keys (sides `held`) hold modifier `vk` (either side,
@@ -245,11 +252,96 @@ crate::stdcall_hook! {
     mod get_async_key_state(vk) -> i32;
 }
 
+/// Packed `(slot_addr << 32) | trampoline_addr` while [`AsyncKeyHook`] is live
+/// (including after `std::mem::forget`); 0 when not installed.
+static ASYNC_KEY_PATCH: AtomicU64 = AtomicU64::new(0);
+
 /// A redirected `GetAsyncKeyState` import; restored when dropped.
-pub struct AsyncKeyHook(#[allow(dead_code)] get_async_key_state::Installed);
+pub struct AsyncKeyHook(get_async_key_state::Installed);
+
+impl AsyncKeyHook {
+    /// The IAT slot patched by this hook.
+    pub fn slot(&self) -> Option<crate::mem::Ptr32<u32>> {
+        self.0.patch_address().map(crate::mem::Ptr32::new)
+    }
+
+    /// The trampoline address written into the IAT slot.
+    pub fn trampoline_address(&self) -> Option<u32> {
+        self.0
+            .patched_bytes()
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    }
+
+    /// Re-writes this hook's IAT slot after an external memory restore (such
+    /// as C3X's `.rdata` snapshot restore on scenario load).
+    pub fn reapply(&self) -> Result<(), crate::hook::HookError> {
+        self.0.reapply()
+    }
+
+    /// Mirrors this hook's patched IAT slot into a `.rdata` snapshot buffer
+    /// covering `[rdata_base, rdata_base + rdata_size)`. Returns `Ok(true)` if
+    /// the slot lies inside the region and was written into `snapshot_buf`.
+    pub fn sync_snapshot(
+        &self,
+        rdata_base: u32,
+        rdata_size: u32,
+        snapshot_buf: u32,
+    ) -> Result<bool, crate::mem::MemError> {
+        let (Some(slot), Some(bytes)) = (self.0.patch_address(), self.0.patched_bytes()) else {
+            return Ok(false);
+        };
+        crate::hook::sync_patch_to_snapshot(slot, bytes, rdata_base, rdata_size, snapshot_buf)
+    }
+}
+
+impl Drop for AsyncKeyHook {
+    fn drop(&mut self) {
+        ASYNC_KEY_PATCH.store(0, Ordering::Release);
+    }
+}
 
 impl std::fmt::Debug for AsyncKeyHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AsyncKeyHook") }
+}
+
+/// The active `GetAsyncKeyState` IAT patch (`(slot_addr, patched_le_bytes)`),
+/// if [`hook_async_key_state`] is currently installed (including when the
+/// returned [`AsyncKeyHook`] was forgotten for the life of the process).
+pub fn async_key_state_patch() -> Option<(u32, [u8; 4])> {
+    let packed = ASYNC_KEY_PATCH.load(Ordering::Acquire);
+    if packed == 0 {
+        return None;
+    }
+    let slot = (packed >> 32) as u32;
+    let trampoline = packed as u32;
+    Some((slot, trampoline.to_le_bytes()))
+}
+
+/// Re-applies the active `GetAsyncKeyState` IAT patch after an external
+/// snapshot restore (e.g. C3X's `restore_memory_snapshot` overwriting `.rdata`).
+/// Returns `Ok(true)` if the hook is installed and was re-applied, or
+/// `Ok(false)` if it is not installed.
+pub fn reapply_async_key_state() -> Result<bool, crate::hook::HookError> {
+    let Some((slot, bytes)) = async_key_state_patch() else {
+        return Ok(false);
+    };
+    crate::hook::write_code(slot, &bytes)?;
+    Ok(true)
+}
+
+/// Mirrors the active `GetAsyncKeyState` IAT patch into a `.rdata` snapshot
+/// buffer covering `[rdata_base, rdata_base + rdata_size)`. Returns `Ok(true)`
+/// if installed and inside the region, `Ok(false)` otherwise.
+pub fn sync_async_key_state_snapshot(
+    rdata_base: u32,
+    rdata_size: u32,
+    snapshot_buf: u32,
+) -> Result<bool, crate::mem::MemError> {
+    let Some((slot, bytes)) = async_key_state_patch() else {
+        return Ok(false);
+    };
+    crate::hook::sync_patch_to_snapshot(slot, &bytes, rdata_base, rdata_size, snapshot_buf)
 }
 
 /// `GetAsyncKeyState(vk)` as a program driven by forwarded keys should see
@@ -269,10 +361,18 @@ fn combined(system: i16, vk: u32) -> i16 {
 
 /// Redirects `module`'s `GetAsyncKeyState` import to [`async_key_state`]'s
 /// answer. C3X calls through the game's import slot too. `None` if the
-/// module does not import it. Once per process.
+/// module does not import it. Once per process; safe to call from `DllMain`
+/// (before C3X captures its `.rdata` snapshot), or re-apply / mirror into a
+/// snapshot later via [`reapply_async_key_state`] and
+/// [`sync_async_key_state_snapshot`].
 pub fn hook_async_key_state(module: u32) -> Result<Option<AsyncKeyHook>, crate::hook::HookError> {
     let Some(slot) = crate::pe::import_slot(module, "USER32.dll", "GetAsyncKeyState")? else { return Ok(None) };
     let installed = get_async_key_state::install_slot(slot, |call| i32::from(combined(call.original() as i16, call.vk)))?;
+    if let (Some(addr), Some(bytes)) = (installed.patch_address(), installed.patched_bytes()) {
+        if let Ok(trampoline) = bytes.try_into().map(u32::from_le_bytes) {
+            ASYNC_KEY_PATCH.store((u64::from(addr) << 32) | u64::from(trampoline), Ordering::Release);
+        }
+    }
     Ok(Some(AsyncKeyHook(installed)))
 }
 
@@ -749,5 +849,38 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(modifiers(), before);
+    }
+
+    #[cfg(target_arch = "x86")]
+    #[test]
+    fn async_key_hook_tracks_patch_syncs_snapshot_and_reapplies() {
+        let Some(hook) = hook_async_key_state(crate::pe::main_module()).expect("hook") else {
+            return;
+        };
+        let slot = hook.slot().expect("slot");
+        let trampoline = hook.trampoline_address().expect("trampoline");
+        assert_eq!(async_key_state_patch(), Some((slot.raw(), trampoline.to_le_bytes())));
+
+        // Mirror into a simulated .rdata snapshot covering the IAT slot.
+        let base = slot.raw().wrapping_sub(16);
+        let mut snapshot = vec![0xEEu8; 64];
+        assert!(hook.sync_snapshot(base, 64, snapshot.as_mut_ptr() as u32).unwrap());
+        assert_eq!(&snapshot[16..20], &trampoline.to_le_bytes());
+
+        // Also works via module-level helper (for forgotten hooks).
+        let mut snapshot2 = vec![0xDDu8; 64];
+        assert!(sync_async_key_state_snapshot(base, 64, snapshot2.as_mut_ptr() as u32).unwrap());
+        assert_eq!(&snapshot2[16..20], &trampoline.to_le_bytes());
+
+        // Simulate C3X snapshot restore clobbering the IAT slot, then re-apply.
+        let fake_orig = 0x0102_0304u32;
+        crate::hook::write_code(slot.raw(), &fake_orig.to_le_bytes()).unwrap();
+        assert_eq!(slot.read().unwrap(), fake_orig);
+        assert!(reapply_async_key_state().unwrap());
+        assert_eq!(slot.read().unwrap(), trampoline);
+
+        drop(hook);
+        assert_eq!(async_key_state_patch(), None);
+        assert!(!reapply_async_key_state().unwrap());
     }
 }

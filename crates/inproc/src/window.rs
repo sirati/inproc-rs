@@ -69,16 +69,18 @@ impl Window {
             found: Vec<Window>,
         }
         unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
-            // SAFETY: `data` is the `&mut Search` passed to `EnumWindows`
-            // below, which outlives the enumeration.
-            let search = unsafe { &mut *(data as *mut Search) };
-            let mut pid = 0;
-            // SAFETY: plain Win32 queries on a handle the system gave us.
-            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-            if pid == search.pid && (!search.visible || unsafe { IsWindowVisible(hwnd) } != 0) {
-                search.found.push(Window(hwnd as isize));
-            }
-            1
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `data` is the `&mut Search` passed to `EnumWindows`
+                // below, which outlives the enumeration.
+                let search = unsafe { &mut *(data as *mut Search) };
+                let mut pid = 0;
+                // SAFETY: plain Win32 queries on a handle the system gave us.
+                unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+                if pid == search.pid && (!search.visible || unsafe { IsWindowVisible(hwnd) } != 0) {
+                    search.found.push(Window(hwnd as isize));
+                }
+            }));
+            i32::from(ok.is_ok())
         }
         // SAFETY: trivial query.
         let pid = unsafe { GetCurrentProcessId() };

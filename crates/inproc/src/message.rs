@@ -2,7 +2,8 @@
 //! messages run on the window's thread, in the same queue as keyboard and
 //! pointer input. Other messages continue through its existing procedure.
 
-use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -24,46 +25,135 @@ pub struct Message {
 type Handler = Box<dyn Fn(Message) -> Option<isize> + Send + Sync>;
 
 /// One intercepted window. The window procedure (on the game's thread, for
-/// every message) finds its entry by scanning these atomics: nothing it
-/// reads can make it wait for the thread installing or removing an entry.
+/// every message) finds its entry by scanning these atomics and holding a
+/// lock-free reference count: nothing it reads can make it wait for the thread
+/// installing or removing an entry, and a slot is only freed once every live
+/// procedure frame using it has returned.
 struct Entry {
-    /// The window's handle; [`FREE`] or [`BUSY`] (being filled or emptied).
+    /// The window's handle; [`FREE`] or [`BUSY`] (being filled or freed).
     window: AtomicIsize,
     previous: AtomicIsize,
     handler: crate::hook::HandlerSlot<Handler>,
+    /// Low bits: active `procedure` frames; high bits: [`RETIRED`] / [`FREEING`].
+    refs: AtomicUsize,
 }
 
 const FREE: isize = 0;
 const BUSY: isize = -1;
+const RETIRED: usize = 1usize << (usize::BITS - 1);
+const FREEING: usize = 1usize << (usize::BITS - 2);
+const COUNT_MASK: usize = !(RETIRED | FREEING);
 /// More windows than a process intercepts at once.
 const ENTRIES: usize = 32;
 static TABLE: [Entry; ENTRIES] = [const {
-    Entry { window: AtomicIsize::new(FREE), previous: AtomicIsize::new(0), handler: crate::hook::HandlerSlot::new() }
-}; ENTRIES];
-
-fn find(window: isize) -> Option<&'static Entry> {
-    TABLE.iter().find(|e| e.window.load(SeqCst) == window)
-}
-
-/// The entry's procedure and handler, if it still belongs to `window`
-/// after reading them (an entry is reused only after its window is gone).
-fn lookup(window: isize) -> Option<(isize, &'static Handler)> {
-    let entry = find(window)?;
-    let found = (entry.previous.load(SeqCst), entry.handler.get()?);
-    (entry.window.load(SeqCst) == window).then_some(found)
-}
-
-fn release(window: isize) {
-    if let Some(entry) = find(window) {
-        let _ = entry.window.compare_exchange(window, FREE, SeqCst, SeqCst);
+    Entry {
+        window: AtomicIsize::new(FREE),
+        previous: AtomicIsize::new(0),
+        handler: crate::hook::HandlerSlot::new(),
+        refs: AtomicUsize::new(0),
     }
+}; ENTRIES];
+/// Serializes rare install and uninstall calls; never acquired by `procedure`.
+static TABLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn find_active(window: isize) -> Option<&'static Entry> {
+    TABLE.iter().find(|e| {
+        e.window.load(SeqCst) == window && (e.refs.load(SeqCst) & (RETIRED | FREEING)) == 0
+    })
+}
+
+fn try_free(entry: &'static Entry) {
+    if entry
+        .refs
+        .compare_exchange(RETIRED, RETIRED | FREEING, SeqCst, SeqCst)
+        .is_ok()
+    {
+        entry.window.store(BUSY, SeqCst);
+        entry.handler.set(None);
+        entry.previous.store(0, SeqCst);
+        entry.refs.store(0, SeqCst);
+        entry.window.store(FREE, SeqCst);
+    }
+}
+
+fn retire(entry: &'static Entry) {
+    entry.refs.fetch_or(RETIRED, SeqCst);
+    try_free(entry);
+}
+
+struct EntryGuard {
+    entry: &'static Entry,
+    previous: isize,
+    handler: Option<&'static Handler>,
+    retired: bool,
+}
+
+impl Drop for EntryGuard {
+    fn drop(&mut self) {
+        let prev = self.entry.refs.fetch_sub(1, SeqCst);
+        if prev == (RETIRED | 1) {
+            try_free(self.entry);
+        }
+    }
+}
+
+/// Acquires a lock-free reference to `window`'s entry for one `procedure` call.
+/// Prefers an active entry; falls back to a retiring entry so a message already
+/// dispatched to `procedure` during uninstall still reaches `previous`.
+fn enter(window: isize) -> Option<EntryGuard> {
+    for allow_retired in [false, true] {
+        for entry in &TABLE {
+            if entry.window.load(SeqCst) != window {
+                continue;
+            }
+            let mut r = entry.refs.load(SeqCst);
+            loop {
+                if r & FREEING != 0 || (!allow_retired && r & RETIRED != 0) || r & COUNT_MASK == COUNT_MASK {
+                    break;
+                }
+                match entry.refs.compare_exchange_weak(r, r + 1, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        if entry.window.load(SeqCst) == window {
+                            let retired = r & RETIRED != 0;
+                            let previous = entry.previous.load(SeqCst);
+                            let handler = (!retired).then(|| entry.handler.get()).flatten();
+                            return Some(EntryGuard { entry, previous, handler, retired });
+                        }
+                        let prev = entry.refs.fetch_sub(1, SeqCst);
+                        if prev == (RETIRED | 1) {
+                            try_free(entry);
+                        }
+                        break;
+                    }
+                    Err(actual) => r = actual,
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn call_previous(
+    previous: isize,
+    window: HWND,
+    id: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if previous == 0 {
+        return 0;
+    }
+    // SAFETY: previous is the actual WNDPROC returned by Windows when this
+    // live same-process window was subclassed.
+    let previous = unsafe { std::mem::transmute(previous) };
+    unsafe { CallWindowProcW(previous, window, id, wparam, lparam) }
 }
 
 /// Whether this process still has an active interceptor for the window.
 /// Destroying a window removes its entry before a stale cached handle can
 /// advertise a private-message endpoint to another thread.
 pub fn is_intercepted(window: Window) -> bool {
-    find(window.handle() as isize).is_some()
+    find_active(window.handle() as isize).is_some()
 }
 
 /// A process-wide message ID, shared by senders and receivers using the
@@ -91,38 +181,50 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let Some((previous, handler)) = lookup(window as isize) else { return 0 };
+    let Some(guard) = enter(window as isize) else { return 0 };
+    if guard.retired {
+        return unsafe { call_previous(guard.previous, window, id, wparam, lparam) };
+    }
+    let Some(handler) = guard.handler else {
+        return unsafe { call_previous(guard.previous, window, id, wparam, lparam) };
+    };
     let message = Message {
         window: Window::from_handle(window as usize as u32),
         id,
         wparam,
         lparam,
     };
-    if crate::keyboard::dispatch_forwarded(message) || crate::keyboard::observe(message) {
-        return 0;
+    let keyboard_handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::keyboard::dispatch_forwarded(message) || crate::keyboard::observe(message)
+    }));
+    match keyboard_handled {
+        Ok(true) => return 0,
+        Ok(false) => {}
+        Err(_) => {
+            let _ = std::panic::catch_unwind(|| log::error!("keyboard message hook panicked"));
+        }
     }
     // A game can open another modal dialog and dispatch messages recursively
     // from inside the handler; nothing here is held across it.
-    let handled =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(message)))
-            .unwrap_or_else(|_| {
-                log::error!("window message handler panicked");
-                None
-            });
-    if id == WM_NCDESTROY {
-        release(window as isize);
-    }
-    let result = match handled {
-        Some(result) => result,
-        None => {
-            // SAFETY: previous is the actual WNDPROC returned by Windows
-            // when this live same-process window was subclassed.
-            let previous = unsafe { std::mem::transmute(previous) };
-            unsafe { CallWindowProcW(previous, window, id, wparam, lparam) }
+    let handled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(message))) {
+        Ok(handled) => handled,
+        Err(_) => {
+            let _ = std::panic::catch_unwind(|| log::error!("window message handler panicked"));
+            None
         }
     };
     if id == WM_NCDESTROY {
-        crate::paint::destroyed(window as usize as u32);
+        retire(guard.entry);
+    }
+    let previous = guard.entry.previous.load(SeqCst);
+    let result = match handled {
+        Some(result) => result,
+        None => unsafe { call_previous(if previous != 0 { previous } else { guard.previous }, window, id, wparam, lparam) },
+    };
+    if id == WM_NCDESTROY {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::paint::destroyed(window as usize as u32);
+        }));
     }
     result
 }
@@ -135,8 +237,9 @@ pub struct Interceptor {
 
 impl Drop for Interceptor {
     fn drop(&mut self) {
+        let _lock = TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let window = self.window.handle() as usize as HWND;
-        let Some(entry) = find(window as isize) else {
+        let Some(entry) = find_active(window as isize) else {
             return;
         };
         // SAFETY: querying and restoring this process's window procedure.
@@ -144,7 +247,7 @@ impl Drop for Interceptor {
         unsafe {
             if GetWindowLongPtrW(window, GWLP_WNDPROC) as isize == procedure as *const () as isize {
                 SetWindowLongPtrW(window, GWLP_WNDPROC, entry.previous.load(SeqCst) as _);
-                release(window as isize);
+                retire(entry);
             }
         }
     }
@@ -157,9 +260,21 @@ pub fn intercept(
     window: Window,
     handler: impl Fn(Message) -> Option<isize> + Send + Sync + 'static,
 ) -> std::io::Result<Interceptor> {
+    let _lock = TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let handle = window.handle() as usize as HWND;
     let already = || std::io::Error::other("window message interceptor already installed");
-    if find(handle as isize).is_some() {
+    if find_active(handle as isize).is_some() {
+        return Err(already());
+    }
+    let self_proc = procedure as *const () as isize;
+    // SAFETY: querying this process's window procedure.
+    unsafe { SetLastError(0) };
+    let probed = unsafe { GetWindowLongPtrW(handle, GWLP_WNDPROC) } as isize;
+    if probed == 0 {
+        let error = unsafe { GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    if probed == self_proc {
         return Err(already());
     }
     let Some(entry) = TABLE
@@ -169,28 +284,28 @@ pub fn intercept(
         return Err(std::io::Error::other("too many intercepted windows"));
     };
     // The entry is complete before our procedure can be called: the
-    // previous procedure is read first and corrected after the swap.
+    // previous procedure is validated and published before installing.
     entry.handler.set(Some(Box::new(handler)));
-    // SAFETY: querying this process's window procedure.
-    entry.previous.store(unsafe { GetWindowLongPtrW(handle, GWLP_WNDPROC) } as isize, SeqCst);
+    entry.previous.store(probed, SeqCst);
+    entry.refs.store(0, SeqCst);
     entry.window.store(handle as isize, SeqCst);
-    if TABLE.iter().filter(|e| e.window.load(SeqCst) == handle as isize).count() > 1 {
-        // Another thread intercepted the same window at the same time.
-        entry.window.store(FREE, SeqCst);
-        return Err(already());
-    }
     unsafe { SetLastError(0) };
     // SAFETY: window is a same-process HWND found by Window's enumerator;
     // procedure has the documented Windows callback calling convention.
     let previous =
-        unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, procedure as *const () as isize as _) }
-            as isize;
+        unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, self_proc as _) } as isize;
     if previous == 0 {
         let error = unsafe { GetLastError() };
-        entry.window.store(FREE, SeqCst);
+        retire(entry);
         return Err(std::io::Error::from_raw_os_error(error as i32));
     }
-    entry.previous.store(previous, SeqCst);
+    if previous == self_proc {
+        retire(entry);
+        return Err(already());
+    }
+    if previous != probed {
+        entry.previous.store(previous, SeqCst);
+    }
     Ok(Interceptor { window })
 }
 
@@ -342,6 +457,57 @@ mod tests {
         assert!(ages[1].1 < 500, "input handled at once is fresh: {ages:?}");
         drop(hook);
         // SAFETY: created above; the interceptor is gone.
+        unsafe {
+            assert_ne!(DestroyWindow(handle), 0);
+            assert_ne!(UnregisterClassW(class.as_ptr(), instance), 0);
+        }
+    }
+
+    #[test]
+    fn panicking_message_handler_falls_back_to_original_without_unwinding() {
+        let class: Vec<u16> = "Civ3RendererMessagePanicTest\0".encode_utf16().collect();
+        let id = register("civ3-renderer/test-message-panic-fallback/v1");
+        assert_ne!(id, 0);
+        ID.store(id, Ordering::Relaxed);
+        SEEN.with_borrow_mut(Vec::clear);
+        let (instance, handle) = unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let descriptor = WNDCLASSW {
+                lpfnWndProc: Some(original),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&descriptor), 0);
+            let handle = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!handle.is_null());
+            (instance, handle)
+        };
+        let window = Window::from_handle(handle as usize as u32);
+        let hook = intercept(window, move |message| {
+            if message.id == id {
+                panic!("expected panic inside message handler");
+            }
+            None
+        })
+        .unwrap();
+        assert!(window.post_message(id, 42));
+        pump();
+        assert_eq!(SEEN.with_borrow(Vec::clone), [(false, 42)]);
+        drop(hook);
         unsafe {
             assert_ne!(DestroyWindow(handle), 0);
             assert_ne!(UnregisterClassW(class.as_ptr(), instance), 0);
