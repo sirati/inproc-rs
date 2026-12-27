@@ -31,7 +31,7 @@
 //! Everything `unsafe` in the project's Windows interop lives in this crate.
 #![cfg_attr(not(windows), allow(dead_code, unused))]
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod alloc;
 pub mod hook;
 pub mod hook_time;
@@ -68,7 +68,7 @@ pub mod wine;
 pub mod dll;
 
 pub use logging::log_to_file;
-pub use mem::{MemError, Ptr32};
+pub use mem::{BulkReader, MemError, MemReader, MemSlice, MemSpan, Ptr32};
 
 /// Defines the DLL's entry point. `init` runs once, on its own thread, after
 /// the DLL is loaded; panics in it are caught and logged. `early`, if given,
